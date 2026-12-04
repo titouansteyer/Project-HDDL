@@ -1,0 +1,13 @@
+# Versions figées. PyTorch est à installer AVANT ce fichier depuis le bon index
+# (CPU / CUDA / MPS), voir la section "Installation" du README.
+torch==2.15.0
+torchvision==0.29.2
+numpy==2.5.4
+matplotlib==3.11.2
+pandas==3.1.2
+tqdm==4.70.1
+scikit-learn==1.9.1
+jupyter==1.1.1
+PyYAML==6.0.4
+# Requis par torchvision pour lire les labels (.mat) de Flowers-102
+scipy==1.18.1
