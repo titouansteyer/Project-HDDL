@@ -139,12 +139,50 @@ Ces choix ont été faits avant le passage à CIFAR-10 seul (§6) ; ils restent 
 **Notebook `notebooks/main.ipynb`** : visualisation de CIFAR-10 (images par classe) et de chaque augmentation en 32×32 : crop (`RandomResizedCrop`, plusieurs `scale`), flip, color jitter (chaque composante à valeur fixe, puis aléatoire pour s = 0,25 / 0,5 / 1,0), niveaux de gris, flou gaussien (pour comparaison), pipeline SimCLR complet et paires de vues.
 Remarque : en 32×32, le crop SimCLR standard (`scale` min 0,08) peut ne garder qu'une zone d'environ 9×9 pixels.
 
-## 8. Étape suivante
+## 8. Décidé : réglages de la première expérience (08/12/2026)
 
-**À décider**, maintenant que seul CIFAR-10 est utilisé :
-- **images de pré-entraînement** : CIFAR-10 train complet (50 000) ?
-- **durée** des runs (nombre de pas ou d'epochs) et **nombre de seeds** ;
-- **évaluation** : linear probe (encodeur gelé, classifieur linéaire entraîné avec les labels sur train, précision sur test) à préciser ;
-- **liste et ordre des augmentations** à tester après le color jitter.
+- **Pré-entraînement** sur CIFAR-10 train complet (**50 000 images**, sans labels).
+- **1 seed** (seed 0) pour l'instant. On en ajoutera si deux valeurs de s donnent des précisions trop proches.
+- **100 epochs** par run (19 500 pas de batch 256), pour l'instant : ≈ 48 min par run, ≈ 3 h 15 pour les 4 valeurs de s. Passer à 200 epochs si les résultats sont flous.
+- **Évaluation par linear probe** (`src/linear_probe.py`) :
+  - encodeur gelé (mode eval, tête de projection jetée) ;
+  - h (512) calculé une seule fois pour les 50 000 images de train et les 10 000 de test, sans augmentation ;
+  - h standardisé (moyenne et écart-type de train) ;
+  - classifieur linéaire 512 → 10, Adam lr 1e-3, batch 256, 100 epochs, sans weight decay ;
+  - résultat : précision sur test, écrite dans `checkpoints/<run>/probe.json`. Environ 17 s par évaluation.
+- **Référence plancher** : le même linear probe sur un ResNet-18 à poids aléatoires (seed 0), jamais entraîné. Un run SimCLR qui ne fait pas mieux n'a rien appris d'utile.
 
-**À faire** dans le code : remplacer les augmentations de `src/simclr.py` par le color jitter seul (p = 1, s en paramètre, valeurs du §5) et passer la résolution par défaut de 64 à 32 (`simclr_augment`, `train_simclr.py`), puis refaire un court run de test pour vérifier que la perte baisse.
+## 9. Fait : code de la première expérience et tests (08/12/2026)
+
+**Code** :
+- `src/simclr.py` : `jitter_augment(s)` (color jitter seul, p = 1) ; `TwoViews(..., augment="jitter" | "simclr")` ; résolution par défaut 32.
+- `src/train_simclr.py` : options `--augment {jitter, simclr}` (obligatoire), `--epochs` (au lieu de `--steps`, converti en pas), `--resolution` 32 par défaut. À la reprise d'un run, le script refuse de continuer si les réglages (s, augmentation, lr…) diffèrent de ceux enregistrés dans `config.json`.
+- `src/linear_probe.py` : linear probe ci-dessus, sur un run (`--run-name`) ou sur un encodeur aléatoire (`--random-init`).
+
+**Tests** (vérification du code seulement, pas des résultats) :
+
+| Encodeur | Précision linéaire train | **Précision test** |
+|---|---|---|
+| ResNet-18 aléatoire (référence plancher) | 48,8 % | **45,6 %** |
+| Run de test `test_jitter` : jitter s = 0,5, 100 pas (≈ 0,5 epoch) | 50,1 % | **48,4 %** |
+
+- Le run de test : perte 5,09 (pas 10) → 4,45 (pas 100), 0,147 s/pas, 1,45 Go : identique à `notebooks/timing.ipynb`.
+- Le plancher aléatoire est élevé (45,6 %, contre 10 % pour le hasard) : un ResNet non entraîné donne déjà des features en partie utiles. Les runs SimCLR devront être comparés à ce plancher, pas à 10 %.
+
+## 10. À faire
+
+Le code est prêt et testé (§9) ; rien n'a encore été lancé.
+
+- [ ] **Lancer les 4 runs** (s = 0,25 ; 0,5 ; 1,0 ; 1,5), avec le script `scripts/run_jitter.sh` : référence aléatoire, puis pour chaque s l'entraînement (100 epochs, ≈ 48 min) et le linear probe (≈ 17 s), puis le récapitulatif des précisions. Total ≈ 3 h 15.
+
+  ```bash
+  cd Project-HDDL                                                          # racine du projet, avec le Python qui a torch
+  nohup bash scripts/run_jitter.sh > checkpoints/run_jitter.log 2>&1 &     # les 4 valeurs (continue si on ferme le terminal)
+  tail -f checkpoints/run_jitter.log                                       # suivre ; Ctrl+C arrête l'affichage, pas le run
+  ```
+
+  Une seule valeur : `bash scripts/run_jitter.sh 0.5` (on peut faire les runs un par un, quand on a ≈ 50 min).
+  Si c'est interrompu : relancer la même commande, chaque run reprend à son dernier checkpoint (toutes les 100 étapes) ; un run terminé n'est pas refait.
+- [ ] **Analyser** : dans un notebook, tracer la précision test en fonction de s, avec la référence aléatoire (45,6 %) en ligne horizontale. Courbe en cloche ou non ? Pourquoi ?
+- [ ] **Si les résultats sont flous** (précisions trop proches) : passer à 200 epochs ou ajouter des seeds (§8).
+- [ ] **Ensuite** : choisir la deuxième augmentation à ajouter au color jitter (probablement le crop) et refaire la comparaison.

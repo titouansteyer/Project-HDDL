@@ -4,7 +4,8 @@ Choix fixés (PROTOCOL.md) :
 - encodeur ResNet-18 variante CIFAR (conv1 3x3 stride 1, sans max-pool), sortie 512 ;
 - tête de projection MLP 512 -> 512 -> 128 ;
 - perte NT-Xent, température tau = 0,5 ;
-- augmentations SimCLR standard, sans flou ; la force s du color jitter est un paramètre.
+- augmentations : `jitter` (color jitter seul, p = 1, première expérience, §5) ou `simclr`
+  (pipeline SimCLR standard sans flou) ; la force s du color jitter est un paramètre.
 """
 
 import torch
@@ -48,23 +49,48 @@ def nt_xent(z1: torch.Tensor, z2: torch.Tensor, tau: float = 0.5) -> torch.Tenso
     return F.cross_entropy(sim, targets)
 
 
-def simclr_augment(resolution: int = 64, s: float = 0.5):
+def color_jitter(s: float) -> transforms.ColorJitter:
+    """Color jitter paramétré comme dans SimCLR : force s -> (0.8s, 0.8s, 0.8s, 0.2s)."""
+    return transforms.ColorJitter(0.8 * s, 0.8 * s, 0.8 * s, 0.2 * s)
+
+
+def jitter_augment(s: float = 0.5):
+    """Color jitter seul, appliqué à chaque vue (p = 1), sans crop, flip ni grayscale (PROTOCOL.md §5)."""
+    return transforms.Compose([
+        color_jitter(s),
+        transforms.ToTensor(),
+    ])
+
+
+def simclr_augment(resolution: int = 32, s: float = 0.5):
     """Augmentation SimCLR standard pour une vue (entrée : image PIL déjà en resolution x resolution)."""
     return transforms.Compose([
         transforms.RandomResizedCrop(resolution, scale=(0.08, 1.0)),
         transforms.RandomHorizontalFlip(),
-        transforms.RandomApply([transforms.ColorJitter(0.8 * s, 0.8 * s, 0.8 * s, 0.2 * s)], p=0.8),
+        transforms.RandomApply([color_jitter(s)], p=0.8),
         transforms.RandomGrayscale(p=0.2),
         transforms.ToTensor(),
     ])
 
 
-class TwoViews:
-    """Ramène l'image à resolution x resolution (§3 du protocole), puis en tire deux vues augmentées."""
+AUGMENTATIONS = ("jitter", "simclr")
 
-    def __init__(self, resolution: int, s: float):
+
+def make_augment(name: str, resolution: int, s: float):
+    """Augmentation d'une vue, choisie par son nom (option --augment de train_simclr.py)."""
+    if name == "jitter":
+        return jitter_augment(s)
+    if name == "simclr":
+        return simclr_augment(resolution, s)
+    raise ValueError(f"augmentation inconnue : {name} (attendu : {AUGMENTATIONS})")
+
+
+class TwoViews:
+    """Ramène l'image à resolution x resolution, puis en tire deux vues augmentées indépendantes."""
+
+    def __init__(self, resolution: int, s: float, augment: str = "simclr"):
         self.base = transforms.Compose([transforms.Resize(resolution), transforms.CenterCrop(resolution)])
-        self.augment = simclr_augment(resolution, s)
+        self.augment = make_augment(augment, resolution, s)
 
     def __call__(self, img):
         img = self.base(img)
