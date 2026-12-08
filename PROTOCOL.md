@@ -7,6 +7,19 @@ Axe initial, mis de côté : effet de la force du color jitter selon le type d'i
 Ce document ne contient que ce qui est fait ou décidé, puis l'étape suivante. Le reste sera ajouté au fur et à mesure.
 (L'ancienne version complète est dans l'historique git, commit `3a53be3`.)
 
+## 0. Principe de la méthode (rappel)
+
+**Le SSL n'apprend pas à classer.** Pendant le pré-entraînement, le modèle ne voit aucun label et ne sait pas qu'il existe des classes. Il apprend une **représentation** : chaque image devient un vecteur `h` de 512 nombres (sortie du ResNet-18). C'est l'espace de représentation, ou espace latent.
+
+**Les 2 vues.** À chaque lecture d'une image, on lui applique deux fois des augmentations aléatoires : on obtient deux versions différentes de la même photo, les **vues** (paire positive). Elles sont retirées au hasard à chaque epoch.
+
+**Pré-entraînement SimCLR (sans labels)** :
+batch de 256 images → 2 vues chacune = 512 images → ResNet-18 → `h` (512) → tête de projection MLP → `z` (128) → perte NT-Xent : rapprocher les `z` des deux vues d'une même image, les éloigner des 510 autres vues du batch.
+
+**Évaluation (avec labels) : linear probe.** On jette la tête de projection et on gèle le ResNet. Chaque image, sans augmentation, donne son `h`. On entraîne un classifieur linéaire 512 → 10 sur les labels de train, puis on mesure la précision sur test. Une bonne précision signifie que, dans l'espace de représentation, les images d'une même classe sont déjà regroupées.
+
+**Rôle des augmentations (lien avec la question).** Les deux vues doivent avoir la même représentation : l'augmentation dit donc au modèle **ce qu'il doit ignorer** (par ex. le color jitter → la couleur exacte). Une bonne augmentation fait ignorer ce qui est inutile pour reconnaître la classe. Une mauvaise n'oblige à rien, ou efface ce qui compte.
+
 ## 1. Fait : environnement et données
 
 **Machine** : PC de l'INSA, GPU NVIDIA RTX 2000 Ada Generation (16 Go), driver 595.99 (CUDA 13.2).
@@ -45,7 +58,9 @@ Le temps est limité par le GPU, pas par le chargement des données (ici sans au
 
 Ces temps n'incluent pas le coût des augmentations sur CPU.
 
-## 3. Décidé : images en 64×64
+## 3. Décidé (remplacé par §7) : images en 64×64
+
+*Ne s'applique plus : sur CIFAR-10 seul, on reste en 32×32 (§7).*
 
 Les deux datasets sont utilisés en **64×64** (même résolution pour les deux, pour que seule la nature des images change).
 - Flowers-102 : côté court redimensionné à 64, puis center crop.
@@ -80,10 +95,23 @@ Ce run ne sert qu'à vérifier le code : ses augmentations ne correspondent pas 
 
 ## 5. Décidé : augmentations (première expérience)
 
+**Rôle de s et de p (rappel).** Le color jitter modifie à la fois la luminosité, le contraste, la saturation et la teinte, dans un ordre tiré au hasard. Pour chaque vue, un facteur est tiré au hasard pour chacune de ces quatre composantes. **s** (force) est **fixé par nous pour tout un run**. Il règle la largeur de l'intervalle de tirage : avec `ColorJitter(0.8s, 0.8s, 0.8s, 0.2s)`, les facteurs de luminosité, contraste et saturation sont tirés dans [1 − 0,8s ; 1 + 0,8s] (1 = inchangé) et la teinte est décalée d'au plus ±0,2s. Par exemple, s = 0,5 donne [0,6 ; 1,4] et s = 1,0 donne [0,2 ; 1,8]. s est donc une intensité **maximale**, pas l'intensité appliquée. **p** est la probabilité d'appliquer le color jitter à une vue : avec p < 1, certaines vues gardent leurs couleurs d'origine. Pour comparaison, le TP DINO utilisait `ColorJitter(0.4, 0.4, 0.2, 0.1)` avec p = 0,8, soit presque s = 0,5 (saturation plus faible), combiné avec crop, flip, grayscale, flou et solarisation.
+
 - **Une seule augmentation : le color jitter**, appliqué à chaque vue (**p = 1**), sans crop, flip ni grayscale.
   Raison de p = 1 : avec p = 0,8, 4 % des paires ont deux vues identiques et 32 % une seule vue modifiée ; s ne serait plus la seule variable.
-- Paramétrisation SimCLR : `ColorJitter(0.8s, 0.8s, 0.8s, 0.2s)`. Deux forces : **s = 0,5 et s = 1,0**.
+- Paramétrisation SimCLR : `ColorJitter(0.8s, 0.8s, 0.8s, 0.2s)`. **Quatre forces : s ∈ {0,25 ; 0,5 ; 1,0 ; 1,5}** (décidé le 08/12/2026, remplace les deux valeurs 0,5 et 1,0).
   s = 0 exclu : sans autre augmentation, les deux vues seraient identiques.
+
+  | s | Luminosité, contraste, saturation | Teinte |
+  |---|---|---|
+  | 0,25 | [0,8 ; 1,2] | ±0,05 |
+  | 0,5 | [0,6 ; 1,4] | ±0,1 |
+  | 1,0 | [0,2 ; 1,8] | ±0,2 |
+  | 1,5 | [0 ; 2,2] (borne basse ramenée à 0 par torchvision : vues noires ou grises possibles) | ±0,3 |
+
+- **Un run indépendant par valeur de s** : chaque run part d'un ResNet-18 neuf, s'entraîne sur les 50 000 images avec s fixé du début à la fin, puis est évalué par linear probe. Tous les autres réglages sont identiques (epochs, batch, seed, optimiseur), pour que **s soit la seule différence**. Mélanger plusieurs s dans un même run ne donnerait qu'un seul modèle et ne permettrait pas de comparer.
+- But : tracer la précision du linear probe en fonction de s. Hypothèse (InfoMin, Tian et al. 2020) : courbe en cloche. Un s trop faible laisse le modèle associer les vues par leurs couleurs. Un s trop fort efface l'information de couleur, qui peut être utile à la classe (grenouilles vertes, fonds bleus).
+- Coût mesuré (`notebooks/timing.ipynb`, ≈ 29 s / epoch) : 4 runs ≈ 3 h 15 à 100 epochs, ≈ 6 h 30 à 200 epochs.
 - Ensuite : ajouter une deuxième augmentation et voir comment l'effet change.
 - Attendu : avec le color jitter seul, les vues ont la même géométrie, le modèle risque d'apprendre peu. Prévoir une référence « linear probe sur ResNet-18 à poids aléatoires » pour le vérifier.
 
@@ -104,13 +132,19 @@ Ces choix ont été faits avant le passage à CIFAR-10 seul (§6) ; ils restent 
 - remplacer Flowers par un dataset plus grand où la couleur est liée à la classe, par ex. GTSRB (panneaux, ≈ 26 600 images train) ;
 - CIFAR réduit à ≈ 1 024 images : jugé trop petit pour SimCLR.
 
-## 7. Étape suivante
+## 7. Fait : résolution 32×32 et exploration des augmentations
+
+**Décision provisoire (08/12/2026)** : on reste en **32×32** natif pour l'instant. Le passage en 64×64 (§3) servait à avoir la même résolution que Flowers, qui est mis de côté. En 32×32, une epoch coûte environ 4× moins (§2).
+
+**Notebook `notebooks/main.ipynb`** : visualisation de CIFAR-10 (images par classe) et de chaque augmentation en 32×32 : crop (`RandomResizedCrop`, plusieurs `scale`), flip, color jitter (chaque composante à valeur fixe, puis aléatoire pour s = 0,25 / 0,5 / 1,0), niveaux de gris, flou gaussien (pour comparaison), pipeline SimCLR complet et paires de vues.
+Remarque : en 32×32, le crop SimCLR standard (`scale` min 0,08) peut ne garder qu'une zone d'environ 9×9 pixels.
+
+## 8. Étape suivante
 
 **À décider**, maintenant que seul CIFAR-10 est utilisé :
-- **résolution** : le passage en 64×64 (§3) servait à avoir la même résolution que Flowers. Sur CIFAR-10 seul, rester en 32×32 natif rend chaque epoch ≈ 4× moins chère (§2) ;
 - **images de pré-entraînement** : CIFAR-10 train complet (50 000) ?
 - **durée** des runs (nombre de pas ou d'epochs) et **nombre de seeds** ;
 - **évaluation** : linear probe (encodeur gelé, classifieur linéaire entraîné avec les labels sur train, précision sur test) à préciser ;
 - **liste et ordre des augmentations** à tester après le color jitter.
 
-**À faire** dans le code : remplacer les augmentations de `src/simclr.py` par le color jitter seul (p = 1, s en paramètre), puis refaire un court run de test pour vérifier que la perte baisse.
+**À faire** dans le code : remplacer les augmentations de `src/simclr.py` par le color jitter seul (p = 1, s en paramètre, valeurs du §5) et passer la résolution par défaut de 64 à 32 (`simclr_augment`, `train_simclr.py`), puis refaire un court run de test pour vérifier que la perte baisse.
